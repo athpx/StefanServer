@@ -1,69 +1,90 @@
-name: RDP (Linux via Tailscale)
+name: SSH (Linux via Tailscale)
 
 on:
   workflow_dispatch:
 
 jobs:
-  secure-rdp-linux:
+  ssh-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 355
 
     steps:
-      - name: Update & install desktop + RDP
+      - name: Install & configure OpenSSH
         shell: bash
         run: |
           set -euxo pipefail
           sudo apt-get update
-          # Desktop environment (เบาๆ)
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xfce4 xfce4-goodies
-          # RDP server
-          sudo apt-get install -y xrdp xorgxrdp dbus-x11
-          # ให้ xrdp ใช้ cert group ตามปกติ
-          sudo adduser xrdp ssl-cert
-          # เปิด service
-          sudo systemctl enable xrdp
-          sudo systemctl restart xrdp
+          sudo apt-get install -y openssh-server
 
-      - name: Create RDP user with strong password
+          # เปิดบริการ
+          sudo systemctl enable ssh
+          sudo systemctl restart ssh
+
+      - name: Create SSH user (key-first, fallback to password)
         shell: bash
+        env:
+          SSH_PUBKEY: ${{ secrets.SSH_PUBKEY }}
         run: |
           set -euxo pipefail
-          USERNAME="rdp"
-
-          # ลบถ้ามีอยู่เดิม (กันชน)
+          USERNAME="ssh"
+          # ลบผู้ใช้เดิมถ้ามี (กันชน)
           if id "$USERNAME" &>/dev/null; then
             sudo deluser --remove-home "$USERNAME" || true
           fi
 
-          # รหัสผ่านสุ่มแบบแข็งแรง (มี A-Z a-z 0-9 และสัญลักษณ์)
-          PASS="$(tr -dc 'A-Za-z0-9!@#%^&*()_+-={}[]:;<>,.?~' </dev/urandom | head -c 20)"
-
-          # สร้างผู้ใช้ + โฮม + ใส่กลุ่มพื้นฐาน
           sudo useradd -m -s /bin/bash "$USERNAME"
-          echo "${USERNAME}:${PASS}" | sudo chpasswd
 
-          # ให้สิทธิ์เสริม (จำเป็นบางกรณี เช่น sound/plugdev ไม่จำเป็นก็ได้)
-          sudo usermod -aG sudo "$USERNAME" || true
+          if [[ -n "${SSH_PUBKEY:-}" ]]; then
+            # ใช้ Key-based auth (แนะนำ)
+            sudo -u "$USERNAME" mkdir -p "/home/$USERNAME/.ssh"
+            echo "$SSH_PUBKEY" | sudo tee "/home/$USERNAME/.ssh/authorized_keys" >/dev/null
+            sudo chmod 700 "/home/$USERNAME/.ssh"
+            sudo chmod 600 "/home/$USERNAME/.ssh/authorized_keys"
+            sudo chown -R "$USERNAME:$USERNAME" "/home/$USERNAME/.ssh"
 
-          # ตั้งค่า session ของ xfce ให้เข้าได้ผ่าน xrdp
-          echo "xfce4-session" | sudo tee /home/${USERNAME}/.xsession >/dev/null
-          sudo chown ${USERNAME}:${USERNAME} /home/${USERNAME}/.xsession
+            AUTH_METHOD="key"
+            PASS_PLACEHOLDER="(key-auth only)"
+          else
+            # ไม่มีคีย์ → เปิด PasswordAuth พร้อมสุ่มรหัสแข็งแรง
+            PASS="$(tr -dc 'A-Za-z0-9!@#%^&*()_+-={}[]:;<>,.?~' </dev/urandom | head -c 20)"
+            echo "${USERNAME}:${PASS}" | sudo chpasswd
+            AUTH_METHOD="password"
+            PASS_PLACEHOLDER="$PASS"
+          fi
 
-          # เก็บไปที่ GITHUB_ENV
+          # เขียน env ให้สเต็ปถัดไป
           {
-            echo "RDP_USER=${USERNAME}"
-            echo "RDP_PASS=${PASS}"
+            echo "SSH_USER=${USERNAME}"
+            echo "SSH_AUTH_METHOD=${AUTH_METHOD}"
+            echo "SSH_PASS=${PASS_PLACEHOLDER}"
           } >> "$GITHUB_ENV"
 
-      - name: Install Tailscale
+      - name: Harden sshd_config
         shell: bash
         run: |
           set -euxo pipefail
-          curl -fsSL https://tailscale.com/install.sh | sh
-          sudo systemctl enable tailscaled
-          sudo systemctl start tailscaled
+          CONF="/etc/ssh/sshd_config"
 
-      - name: Tailscale up
+          # ค่าพื้นฐานให้ปลอดภัยขึ้น
+          sudo sed -i \
+            -e 's/^#\?PermitRootLogin .*/PermitRootLogin no/' \
+            -e 's/^#\?PasswordAuthentication .*/PasswordAuthentication no/' \
+            -e 's/^#\?PubkeyAuthentication .*/PubkeyAuthentication yes/' \
+            -e 's/^#\?ChallengeResponseAuthentication .*/ChallengeResponseAuthentication no/' \
+            -e 's/^#\?UsePAM .*/UsePAM yes/' \
+            "$CONF"
+
+          # เปิด PasswordAuth ถ้าจำเป็น (ไม่มี SSH_PUBKEY)
+          if [[ "${SSH_AUTH_METHOD}" = "password" ]]; then
+            sudo sed -i -e 's/^PasswordAuthentication .*/PasswordAuthentication yes/' "$CONF"
+          fi
+
+          # จำกัดผู้ใช้
+          echo "AllowUsers ${SSH_USER}" | sudo tee -a "$CONF" >/dev/null
+
+          sudo systemctl restart ssh
+
+      - name: Install & bring up Tailscale
         shell: bash
         env:
           TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
@@ -74,79 +95,63 @@ jobs:
             exit 1
           fi
 
-          # ตั้ง hostname อิง run id ให้ไม่ชนกัน
-          HOST="gh-linux-${GITHUB_RUN_ID}"
-          # bring up (–ssh ไม่จำเป็น; เราใช้ RDP)
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo systemctl enable --now tailscaled
+
+          HOST="gh-linux-ssh-${GITHUB_RUN_ID}"
           sudo tailscale up --authkey "${TS_AUTHKEY}" --hostname "${HOST}" --accept-routes=true --reset
 
-          # รอให้ได้ IPv4
+          # รอ IPv4
           for i in {1..12}; do
             TS_IP="$(tailscale ip -4 | head -n1 || true)"
-            if [[ -n "$TS_IP" ]]; then break; fi
+            [[ -n "$TS_IP" ]] && break
             sleep 5
           done
+          [[ -n "${TS_IP:-}" ]] || { echo "No Tailscale IPv4 assigned"; exit 1; }
 
-          if [[ -z "${TS_IP:-}" ]]; then
-            echo "Tailscale IPv4 not assigned" >&2
-            exit 1
-          fi
+          echo "TAILSCALE_IP=${TS_IP}" >> "$GITHUB_ENV"
 
-          {
-            echo "TAILSCALE_IP=${TS_IP}"
-          } >> "$GITHUB_ENV"
-
-      - name: Open firewall for RDP (3389) - ufw/iptables best effort
+      - name: Restrict SSH to Tailscale only
         shell: bash
         run: |
           set -euxo pipefail
-          # GitHub runner ปกติไม่ได้เปิด ufw แต่ลองอนุญาตไว้ (no-op ก็ไม่ error)
-          sudo ufw allow 3389/tcp || true
-          # เพิ่มกฎ iptables อย่างนุ่มๆ (fail-safe)
-          sudo iptables -I INPUT -p tcp --dport 3389 -j ACCEPT || true
+          # อนุญาต SSH เฉพาะ interface tailscale0
+          sudo iptables -I INPUT -i tailscale0 -p tcp --dport 22 -j ACCEPT
+          # ตัด SSH ที่เข้ามาจาก interface อื่น
+          sudo iptables -I INPUT ! -i tailscale0 -p tcp --dport 22 -j DROP || true
 
-      - name: Verify xrdp & port listening
-        shell: bash
-        run: |
-          set -euxo pipefail
-          sudo systemctl status xrdp --no-pager
-          # ตรวจว่าฟังบน 3389 จริง
-          ss -ltn | grep -q ':3389' || (echo "xrdp is not listening on 3389" >&2; exit 1)
-
-      - name: Verify connectivity over Tailscale
-        shell: bash
-        run: |
-          set -euxo pipefail
-          echo "Tailscale IP: $TAILSCALE_IP"
-          # เพราะวิ่งในเครื่องเดียวกัน การ test tcp ออกไปหา $TAILSCALE_IP อาจไม่ตอบเสมอ
-          # อย่างน้อย ping ภายใน overlay
-          ping -c 2 "$TAILSCALE_IP" || true
-          # แสดงเส้นทางเพื่อ debug
-          tailscale status || true
+          # แสดงสถานะสำหรับดีบัก (ไม่ critical)
+          sudo ss -ltn | grep ':22' || true
+          sudo tailscale status || true
 
       - name: Show connection info
         shell: bash
         run: |
           cat <<EOF >> "$GITHUB_STEP_SUMMARY"
-          ## RDP Access (Linux via Tailscale)
+          ## SSH Access (Linux via Tailscale)
           - **Address**: \`$TAILSCALE_IP\`
-          - **Username**: \`$RDP_USER\`
-          - **Password**: \`$RDP_PASS\`
+          - **Port**: \`22\`
+          - **User**: \`$SSH_USER\`
+          - **Auth**: \`$SSH_AUTH_METHOD\`
+          - **Password (if password-auth)**: \`$SSH_PASS\`
 
-          > เปิดด้วย Remote Desktop (mstsc / Microsoft Remote Desktop) ไปที่ \`$TAILSCALE_IP:3389\`  
-          > หมายเหตุ: Runner นี้อยู่ได้ราวๆ 6 ชั่วโมง หรือจนกว่า job จะหมดเวลา
+          \`\`\`bash
+          # ถ้าใช้คีย์:
+          ssh $SSH_USER@$TAILSCALE_IP
+
+          # ถ้าใช้รหัสผ่าน:
+          ssh -o PreferredAuthentications=password -o PubkeyAuthentication=no $SSH_USER@$TAILSCALE_IP
+          \`\`\`
+
+          > หมายเหตุ: GitHub-hosted runner มีอายุงาน ~6 ชม.
           EOF
 
-          echo
-          echo "=== RDP ACCESS ==="
-          echo "Address : $TAILSCALE_IP"
-          echo "Username: $RDP_USER"
-          echo "Password: $RDP_PASS"
-          echo "=================="
+          echo "SSH over Tailscale -> $TAILSCALE_IP (user: $SSH_USER; auth: $SSH_AUTH_METHOD)"
 
       - name: Keep alive
         shell: bash
         run: |
           while true; do
-            echo "[$(date -u +'%F %T')] RDP active; job will end at timeout."
+            echo "[$(date -u +'%F %T')] SSH active; job ends at timeout (~6h)."
             sleep 300
           done
