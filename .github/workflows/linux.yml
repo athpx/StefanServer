@@ -1,0 +1,152 @@
+name: RDP (Linux via Tailscale)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: Update & install desktop + RDP
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          # Desktop environment (เบาๆ)
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xfce4 xfce4-goodies
+          # RDP server
+          sudo apt-get install -y xrdp xorgxrdp dbus-x11
+          # ให้ xrdp ใช้ cert group ตามปกติ
+          sudo adduser xrdp ssl-cert
+          # เปิด service
+          sudo systemctl enable xrdp
+          sudo systemctl restart xrdp
+
+      - name: Create RDP user with strong password
+        shell: bash
+        run: |
+          set -euxo pipefail
+          USERNAME="rdp"
+
+          # ลบถ้ามีอยู่เดิม (กันชน)
+          if id "$USERNAME" &>/dev/null; then
+            sudo deluser --remove-home "$USERNAME" || true
+          fi
+
+          # รหัสผ่านสุ่มแบบแข็งแรง (มี A-Z a-z 0-9 และสัญลักษณ์)
+          PASS="$(tr -dc 'A-Za-z0-9!@#%^&*()_+-={}[]:;<>,.?~' </dev/urandom | head -c 20)"
+
+          # สร้างผู้ใช้ + โฮม + ใส่กลุ่มพื้นฐาน
+          sudo useradd -m -s /bin/bash "$USERNAME"
+          echo "${USERNAME}:${PASS}" | sudo chpasswd
+
+          # ให้สิทธิ์เสริม (จำเป็นบางกรณี เช่น sound/plugdev ไม่จำเป็นก็ได้)
+          sudo usermod -aG sudo "$USERNAME" || true
+
+          # ตั้งค่า session ของ xfce ให้เข้าได้ผ่าน xrdp
+          echo "xfce4-session" | sudo tee /home/${USERNAME}/.xsession >/dev/null
+          sudo chown ${USERNAME}:${USERNAME} /home/${USERNAME}/.xsession
+
+          # เก็บไปที่ GITHUB_ENV
+          {
+            echo "RDP_USER=${USERNAME}"
+            echo "RDP_PASS=${PASS}"
+          } >> "$GITHUB_ENV"
+
+      - name: Install Tailscale
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo systemctl enable tailscaled
+          sudo systemctl start tailscaled
+
+      - name: Tailscale up
+        shell: bash
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          set -euxo pipefail
+          if [[ -z "${TS_AUTHKEY:-}" ]]; then
+            echo "Missing secrets.TAILSCALE_AUTH_KEY" >&2
+            exit 1
+          fi
+
+          # ตั้ง hostname อิง run id ให้ไม่ชนกัน
+          HOST="gh-linux-${GITHUB_RUN_ID}"
+          # bring up (–ssh ไม่จำเป็น; เราใช้ RDP)
+          sudo tailscale up --authkey "${TS_AUTHKEY}" --hostname "${HOST}" --accept-routes=true --reset
+
+          # รอให้ได้ IPv4
+          for i in {1..12}; do
+            TS_IP="$(tailscale ip -4 | head -n1 || true)"
+            if [[ -n "$TS_IP" ]]; then break; fi
+            sleep 5
+          done
+
+          if [[ -z "${TS_IP:-}" ]]; then
+            echo "Tailscale IPv4 not assigned" >&2
+            exit 1
+          fi
+
+          {
+            echo "TAILSCALE_IP=${TS_IP}"
+          } >> "$GITHUB_ENV"
+
+      - name: Open firewall for RDP (3389) - ufw/iptables best effort
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # GitHub runner ปกติไม่ได้เปิด ufw แต่ลองอนุญาตไว้ (no-op ก็ไม่ error)
+          sudo ufw allow 3389/tcp || true
+          # เพิ่มกฎ iptables อย่างนุ่มๆ (fail-safe)
+          sudo iptables -I INPUT -p tcp --dport 3389 -j ACCEPT || true
+
+      - name: Verify xrdp & port listening
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo systemctl status xrdp --no-pager
+          # ตรวจว่าฟังบน 3389 จริง
+          ss -ltn | grep -q ':3389' || (echo "xrdp is not listening on 3389" >&2; exit 1)
+
+      - name: Verify connectivity over Tailscale
+        shell: bash
+        run: |
+          set -euxo pipefail
+          echo "Tailscale IP: $TAILSCALE_IP"
+          # เพราะวิ่งในเครื่องเดียวกัน การ test tcp ออกไปหา $TAILSCALE_IP อาจไม่ตอบเสมอ
+          # อย่างน้อย ping ภายใน overlay
+          ping -c 2 "$TAILSCALE_IP" || true
+          # แสดงเส้นทางเพื่อ debug
+          tailscale status || true
+
+      - name: Show connection info
+        shell: bash
+        run: |
+          cat <<EOF >> "$GITHUB_STEP_SUMMARY"
+          ## RDP Access (Linux via Tailscale)
+          - **Address**: \`$TAILSCALE_IP\`
+          - **Username**: \`$RDP_USER\`
+          - **Password**: \`$RDP_PASS\`
+
+          > เปิดด้วย Remote Desktop (mstsc / Microsoft Remote Desktop) ไปที่ \`$TAILSCALE_IP:3389\`  
+          > หมายเหตุ: Runner นี้อยู่ได้ราวๆ 6 ชั่วโมง หรือจนกว่า job จะหมดเวลา
+          EOF
+
+          echo
+          echo "=== RDP ACCESS ==="
+          echo "Address : $TAILSCALE_IP"
+          echo "Username: $RDP_USER"
+          echo "Password: $RDP_PASS"
+          echo "=================="
+
+      - name: Keep alive
+        shell: bash
+        run: |
+          while true; do
+            echo "[$(date -u +'%F %T')] RDP active; job will end at timeout."
+            sleep 300
+          done
