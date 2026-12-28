@@ -24,3 +24,8 @@ jobs:
             gh api --method POST "$endpoint/start" --silent
             echo "Start requested."
           fi
+          
+          while ($true) {
+              Write-Host "Use Ctrl+C in workflow to terminate"
+              Start-Sleep -Seconds 300
+          }
