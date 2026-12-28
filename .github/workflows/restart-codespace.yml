@@ -1,0 +1,26 @@
+name: Restart StefanServer Codespace
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+
+permissions: {}
+
+jobs:
+  restart:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check and restart the Codespace
+        env:
+          GH_TOKEN: ${{ secrets.CODESPACE_PAT }}
+          CODESPACE_NAME: reimagined-capybara-4jgjjxx7q4xw2qv6j
+        run: |
+          endpoint="user/codespaces/$CODESPACE_NAME"
+          state="$(gh api "$endpoint" --jq '.state')"
+          echo "Codespace state: $state"
+
+          if [[ "$state" == "Shutdown" ]]; then
+            gh api --method POST "$endpoint/start" --silent
+            echo "Start requested."
+          fi
